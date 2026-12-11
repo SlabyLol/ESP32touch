@@ -1,0 +1,86 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: PlatformIO installieren und bauen
+        run: |
+          pip install -U platformio
+          pio run -e esp32dev
+
+      - name: Komplettes Flash-Image bauen (Bootloader + Partitionen + App ab 0x0)
+        run: |
+          pip install "esptool<5"
+          BOOT_APP0=$(find ~/.platformio/packages/framework-arduinoespressif32 -name boot_app0.bin | head -n1)
+          test -n "$BOOT_APP0"
+          d=.pio/build/esp32dev
+          esptool.py --chip esp32 merge_bin -o $d/full-esp32dev.bin \
+            --flash_mode dio --flash_freq 40m --flash_size 4MB \
+            0x1000 $d/bootloader.bin \
+            0x8000 $d/partitions.bin \
+            0xe000 "$BOOT_APP0" \
+            0x10000 $d/firmware.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            .pio/build/esp32dev/firmware.bin
+            .pio/build/esp32dev/full-esp32dev.bin
+
+  release:
+    needs: firmware
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: dist/fw
+
+      - id: version
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          DATE=$(date -u +%Y%m%d-%H%M)
+          VERSION="v${DATE}-${SHORT_SHA}"
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          mkdir -p dist/out
+          cp dist/fw/firmware.bin "dist/out/ESP32touch-${VERSION}-app.bin"
+          cp dist/fw/full-esp32dev.bin "dist/out/ESP32touch-${VERSION}-FLASH-AB-0x0.bin"
+          ls -la dist/out/
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Release ${{ steps.version.outputs.version }}
+          body: |
+            ## ESP32touch Firmware
+
+            **Im Browser (ESP Tool) flashen:**
+            Immer die Datei `*-FLASH-AB-0x0.bin` an **Adresse 0x0** flashen.
+
+            Die Datei `*-app.bin` ist nur die App und bootet alleine nicht.
+
+            Config: ST7789, BL=27, 240x320, TOUCH_CS=33
+          files: dist/out/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
